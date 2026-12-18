@@ -2,7 +2,7 @@
 Zero-Cost SPM Paper 1 PDF Cropper + Skema Parser
 Runs in GitHub Actions (or locally) to:
   1. Download Question PDF + Skema PDF from Telegram
-  2. Parse Skema answer key (A/B/C/D + optional explanation) using Gemini API free tier
+  2. Parse Paper 1 (Kertas 1) answer key from Skema PDF (including combined K1+K2 PDFs) using Gemini API
   3. Detect & crop each question (1..40/50) using PyMuPDF into crisp PNGs
   4. Upload each PNG to your private Telegram Storage Channel to obtain permanent file_ids
   5. Save paper + questions into Cloudflare D1 as a 'draft' and notify admin(s) on Telegram
@@ -62,30 +62,35 @@ def download_telegram_file(file_id: str, dest: Path) -> Path:
 
 def parse_skema_with_gemini(skema_pdf_path: Path) -> dict[int, dict]:
     client = genai.Client(api_key=GEMINI_API_KEY)
-    pdf_bytes = skema_pdf_path.read_bytes()
+    uploaded = client.files.upload(file=str(skema_pdf_path))
 
     prompt = (
-        "Extract the SPM Paper 1 multiple-choice answer key from this Skema PDF. "
+        "Extract ONLY the SPM Paper 1 (Kertas 1) multiple-choice (A/B/C/D) answer key "
+        "from this Skema PDF. If the PDF combines Kertas 1 and Kertas 2, completely ignore "
+        "Kertas 2 / structured / essay answers.\n"
         "Return ONLY valid JSON with this exact structure:\n"
         '{"answers": [{"q_num": 1, "option": "A", "explanation": ""}]}\n'
         "Rules:\n"
         "- option must be one of A, B, C, or D (uppercase).\n"
         "- explanation is optional; if the skema includes a short reason/page ref, "
         "keep it under 160 characters, otherwise use an empty string.\n"
-        "- Include every question number found in the answer key."
+        "- Include every Paper 1 question number found in the answer key."
     )
 
-    response = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
-            types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.0,
-        ),
-    )
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[uploaded, prompt],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.0,
+            ),
+        )
+    finally:
+        try:
+            client.files.delete(name=uploaded.name)
+        except Exception:
+            pass
 
     parsed = json.loads(response.text)
     answers = {}
