@@ -77,15 +77,38 @@ def parse_skema_with_gemini(skema_pdf_path: Path) -> dict[int, dict]:
         "- Include every Paper 1 question number found in the answer key."
     )
 
+    models_to_try = [
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-3.6-flash",
+        "gemini-3-flash-preview",
+    ]
+    response = None
+    last_err = None
+
     try:
-        response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[uploaded, prompt],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.0,
-            ),
-        )
+        for model_name in models_to_try:
+            for attempt in range(3):
+                try:
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=[uploaded, prompt],
+                        config=types.GenerateContentConfig(
+                            response_mime_type="application/json",
+                        ),
+                    )
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    msg = str(exc)
+                    if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
+                        time.sleep(5 * (attempt + 1))
+                        continue
+                    break
+            if response is not None:
+                break
+        if response is None:
+            raise last_err
     finally:
         try:
             client.files.delete(name=uploaded.name)
