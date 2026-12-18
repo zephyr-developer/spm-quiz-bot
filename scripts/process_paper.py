@@ -24,7 +24,7 @@ from google.genai import types
 from PIL import Image, ImageChops
 
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
-STORAGE_CHANNEL_ID = os.environ["STORAGE_CHANNEL_ID"]
+STORAGE_CHANNEL_ID = os.environ["STORAGE_CHANNEL_ID"].strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 CF_ACCOUNT_ID = os.environ["CF_ACCOUNT_ID"]
 CF_D1_DATABASE_ID = os.environ["CF_D1_DATABASE_ID"]
@@ -52,10 +52,13 @@ MODELS_TO_TRY = [
 def tg_api(method: str, data=None, files=None):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
     resp = requests.post(url, data=data, files=files, timeout=60)
-    resp.raise_for_status()
-    out = resp.json()
-    if not out.get("ok"):
-        raise RuntimeError(f"Telegram {method} failed: {out}")
+    try:
+        out = resp.json()
+    except Exception:
+        raise RuntimeError(f"Telegram {method} HTTP {resp.status_code}: {resp.text[:200]}")
+    if not resp.ok or not out.get("ok"):
+        desc = out.get("description", resp.text[:200])
+        raise RuntimeError(f"Telegram {method} error ({resp.status_code}): {desc}")
     return out["result"]
 
 
@@ -154,6 +157,25 @@ def trim_whitespace(img: Image.Image, pad: int = 16) -> Image.Image:
     return img.crop((left, top, right, bottom))
 
 
+def ensure_telegram_photo_ok(img: Image.Image) -> Image.Image:
+    """Ensure image meets Telegram sendPhoto dimension and aspect-ratio limits."""
+    w, h = img.size
+    # Pad tiny or overly thin strips onto white canvas so ratio stays well under 1:20
+    min_w = max(w, 120, int(h / 10))
+    min_h = max(h, 80, int(w / 10))
+    if min_w != w or min_h != h:
+        canvas = Image.new("RGB", (min_w, min_h), (255, 255, 255))
+        canvas.paste(img, ((min_w - w) // 2, (min_h - h) // 2))
+        img = canvas
+        w, h = img.size
+
+    # Telegram requires width + height <= 10000
+    if w + h > 9000:
+        scale = 9000.0 / (w + h)
+        img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
+    return img
+
+
 def stitch_vertical(images: list[Image.Image], gap: int = 12) -> Image.Image:
     if len(images) == 1:
         return images[0]
@@ -210,7 +232,7 @@ def crop_questions_text_mode(doc: fitz.Document, expected_max_q: int) -> dict[in
         clip = fitz.Rect(0, y_start, page_w, min(y_end, page_h))
         pix = page.get_pixmap(matrix=mat, clip=clip, alpha=False)
         img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
-        img = trim_whitespace(img, pad=18)
+        img = ensure_telegram_photo_ok(trim_whitespace(img, pad=18))
 
         buf = io.BytesIO()
         img.save(buf, format="PNG", optimize=True)
@@ -230,7 +252,6 @@ def crop_questions_vision_mode(
     high_mat = fitz.Matrix(200 / 72.0, 200 / 72.0)
     batch_size = 4
 
-    # Map q_num -> list of (page_idx, [ymin, xmin, ymax, xmax])
     boxes_by_q: dict[int, list[tuple[int, list[int]]]] = {}
 
     for start in range(0, len(doc), batch_size):
@@ -283,9 +304,8 @@ def crop_questions_vision_mode(
             boxes_by_q.setdefault(q_num, []).append((page_num - 1, [ymin, xmin, ymax, xmax]))
 
         if end < len(doc):
-            time.sleep(2.0)  # Stay comfortably under free-tier RPM limits
+            time.sleep(2.0)
 
-    # Render high-res crops for each detected question
     page_cache: dict[int, Image.Image] = {}
     cropped_pngs: dict[int, bytes] = {}
 
@@ -306,7 +326,7 @@ def crop_questions_vision_mode(
             part_imgs.append(crop)
 
         if part_imgs:
-            final_img = stitch_vertical(part_imgs)
+            final_img = ensure_telegram_photo_ok(stitch_vertical(part_imgs))
             buf = io.BytesIO()
             final_img.save(buf, format="PNG", optimize=True)
             cropped_pngs[q_num] = buf.getvalue()
@@ -320,7 +340,6 @@ def crop_questions_from_pdf(
     doc = fitz.open(pdf_path)
     try:
         crops = crop_questions_text_mode(doc, expected_max_q)
-        # If the PDF is scanned/image-only (few or zero text-detected questions), use Gemini Vision
         if len(crops) < max(5, expected_max_q // 2):
             vision_crops = crop_questions_vision_mode(client, doc, expected_max_q)
             if len(vision_crops) > len(crops):
@@ -420,7 +439,7 @@ def main():
                 [paper_id, q_num, file_id, ans["correct_option"], ans["explanation"]],
             )
             imported += 1
-            time.sleep(0.4)  # Stay safely under Telegram channel flood limits
+            time.sleep(0.4)
 
         msg = (
             f"Done! Imported {imported}/{len(answers)} questions for "
