@@ -5,6 +5,13 @@ on:
     types: [process_paper]
   workflow_dispatch:
     inputs:
+      bot_key:
+        required: true
+        type: choice
+        options:
+          - bio
+          - phy
+          - sej
       subject:
         required: true
         type: string
@@ -38,7 +45,11 @@ jobs:
 
       - name: Crop questions and upload to Telegram + D1
         env:
+          BOT_KEY: ${{ github.event.client_payload.bot_key || inputs.bot_key || 'master' }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          BIO_BOT_TOKEN: ${{ secrets.BIO_BOT_TOKEN }}
+          PHY_BOT_TOKEN: ${{ secrets.PHY_BOT_TOKEN }}
+          SEJ_BOT_TOKEN: ${{ secrets.SEJ_BOT_TOKEN }}
           STORAGE_CHANNEL_ID: ${{ secrets.STORAGE_CHANNEL_ID }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}

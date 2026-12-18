@@ -23,7 +23,15 @@ from google import genai
 from google.genai import types
 from PIL import Image, ImageChops
 
-TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
+BOT_KEY = os.environ.get("BOT_KEY", "master").strip().lower()
+BOT_TOKEN_ENV_MAP = {
+    "bio": "BIO_BOT_TOKEN",
+    "phy": "PHY_BOT_TOKEN",
+    "sej": "SEJ_BOT_TOKEN",
+    "master": "TELEGRAM_BOT_TOKEN",
+}
+_token_env_name = BOT_TOKEN_ENV_MAP.get(BOT_KEY, "TELEGRAM_BOT_TOKEN")
+TELEGRAM_BOT_TOKEN = os.environ.get(_token_env_name) or os.environ["TELEGRAM_BOT_TOKEN"]
 STORAGE_CHANNEL_ID = os.environ["STORAGE_CHANNEL_ID"].strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
 CF_ACCOUNT_ID = os.environ["CF_ACCOUNT_ID"]
