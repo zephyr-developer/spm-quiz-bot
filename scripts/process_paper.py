@@ -49,27 +49,62 @@ MODELS_TO_TRY = [
 ]
 
 
-def tg_api(method: str, data=None, files=None):
+def tg_api(method: str, data=None, files=None, retries: int = 4):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
-    resp = requests.post(url, data=data, files=files, timeout=60)
-    try:
-        out = resp.json()
-    except Exception:
-        raise RuntimeError(f"Telegram {method} HTTP {resp.status_code}: {resp.text[:200]}")
-    if not resp.ok or not out.get("ok"):
-        desc = out.get("description", resp.text[:200])
-        raise RuntimeError(f"Telegram {method} error ({resp.status_code}): {desc}")
-    return out["result"]
+    last_err = None
+
+    for attempt in range(retries):
+        try:
+            resp = requests.post(url, data=data, files=files, timeout=90)
+        except requests.RequestException as exc:
+            last_err = exc
+            if attempt < retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise RuntimeError(f"Telegram {method} network error: {exc}")
+
+        try:
+            out = resp.json()
+        except Exception:
+            if resp.status_code >= 500 and attempt < retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise RuntimeError(f"Telegram {method} HTTP {resp.status_code}: {resp.text[:200]}")
+
+        if resp.status_code == 429:
+            retry_after = int(out.get("parameters", {}).get("retry_after", 5))
+            time.sleep(min(retry_after + 1, 30))
+            continue
+
+        if resp.status_code >= 500 and attempt < retries - 1:
+            time.sleep(2 * (attempt + 1))
+            continue
+
+        if not resp.ok or not out.get("ok"):
+            desc = out.get("description", resp.text[:200])
+            raise RuntimeError(f"Telegram {method} error ({resp.status_code}): {desc}")
+
+        return out["result"]
+
+    raise RuntimeError(f"Telegram {method} failed after {retries} tries: {last_err}")
 
 
-def download_telegram_file(file_id: str, dest: Path) -> Path:
+def download_telegram_file(file_id: str, dest: Path, retries: int = 4) -> Path:
     info = tg_api("getFile", data={"file_id": file_id})
     file_path = info["file_path"]
     url = f"https://api.telegram.org/file/bot{TELEGRAM_BOT_TOKEN}/{file_path}"
-    resp = requests.get(url, timeout=120)
-    resp.raise_for_status()
-    dest.write_bytes(resp.content)
-    return dest
+
+    for attempt in range(retries):
+        try:
+            resp = requests.get(url, timeout=180)
+            resp.raise_for_status()
+            dest.write_bytes(resp.content)
+            return dest
+        except requests.RequestException as exc:
+            if attempt < retries - 1:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise RuntimeError(f"Failed downloading Telegram file: {exc}")
 
 
 def call_gemini_json(client: genai.Client, contents: list):
@@ -90,7 +125,7 @@ def call_gemini_json(client: genai.Client, contents: list):
             except Exception as exc:
                 last_err = exc
                 msg = str(exc)
-                if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
+                if any(k in msg for k in ("503", "UNAVAILABLE", "429", "Connection", "reset", "timed out")):
                     time.sleep(5 * (attempt + 1))
                     continue
                 break
@@ -102,8 +137,19 @@ def call_gemini_json(client: genai.Client, contents: list):
     return json.loads(response.text)
 
 
+def upload_to_gemini_with_retry(client: genai.Client, path: Path, retries: int = 4):
+    for attempt in range(retries):
+        try:
+            return client.files.upload(file=str(path))
+        except Exception as exc:
+            if attempt < retries - 1:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise exc
+
+
 def parse_skema_with_gemini(client: genai.Client, skema_pdf_path: Path) -> dict[int, dict]:
-    uploaded = client.files.upload(file=str(skema_pdf_path))
+    uploaded = upload_to_gemini_with_retry(client, skema_pdf_path)
 
     prompt = (
         "Extract ONLY the SPM Paper 1 (Kertas 1) multiple-choice (A/B/C/D) answer key "
@@ -160,7 +206,6 @@ def trim_whitespace(img: Image.Image, pad: int = 16) -> Image.Image:
 def ensure_telegram_photo_ok(img: Image.Image) -> Image.Image:
     """Ensure image meets Telegram sendPhoto dimension and aspect-ratio limits."""
     w, h = img.size
-    # Pad tiny or overly thin strips onto white canvas so ratio stays well under 1:20
     min_w = max(w, 120, int(h / 10))
     min_h = max(h, 80, int(w / 10))
     if min_w != w or min_h != h:
@@ -169,7 +214,6 @@ def ensure_telegram_photo_ok(img: Image.Image) -> Image.Image:
         img = canvas
         w, h = img.size
 
-    # Telegram requires width + height <= 10000
     if w + h > 9000:
         scale = 9000.0 / (w + h)
         img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.LANCZOS)
@@ -358,31 +402,44 @@ def upload_to_storage_channel(png_bytes: bytes, caption: str) -> str:
     return res["photo"][-1]["file_id"]
 
 
-def d1_query(sql: str, params=None):
+def d1_query(sql: str, params=None, retries: int = 4):
     url = (
         f"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}"
         f"/d1/database/{CF_D1_DATABASE_ID}/query"
     )
-    resp = requests.post(
-        url,
-        headers={
-            "Authorization": f"Bearer {CF_API_TOKEN}",
-            "Content-Type": "application/json",
-        },
-        json={"sql": sql, "params": params or []},
-        timeout=30,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    if not data.get("success"):
-        raise RuntimeError(f"D1 query failed: {data}")
-    return data["result"][0].get("results", [])
+    for attempt in range(retries):
+        try:
+            resp = requests.post(
+                url,
+                headers={
+                    "Authorization": f"Bearer {CF_API_TOKEN}",
+                    "Content-Type": "application/json",
+                },
+                json={"sql": sql, "params": params or []},
+                timeout=30,
+            )
+            if resp.status_code >= 500 and attempt < retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            data = resp.json()
+            if not data.get("success"):
+                raise RuntimeError(f"D1 query failed: {data}")
+            return data["result"][0].get("results", [])
+        except requests.RequestException as exc:
+            if attempt < retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise RuntimeError(f"D1 network error: {exc}")
 
 
 def notify_admin(text: str):
     if ADMIN_CHAT_ID:
         for cid in [c.strip() for c in ADMIN_CHAT_ID.split(",") if c.strip()]:
-            tg_api("sendMessage", data={"chat_id": cid, "text": text})
+            try:
+                tg_api("sendMessage", data={"chat_id": cid, "text": text})
+            except Exception:
+                pass
 
 
 def main():
@@ -418,15 +475,21 @@ def main():
 
         imported = 0
         missing_crops = []
+        failed_uploads = []
+
         for q_num in sorted(answers.keys()):
             if q_num not in crops:
                 missing_crops.append(q_num)
                 continue
 
             caption = f"{SUBJECT} {YEAR} {STATE} - Q{q_num}"
-            file_id = upload_to_storage_channel(crops[q_num], caption)
-            ans = answers[q_num]
+            try:
+                file_id = upload_to_storage_channel(crops[q_num], caption)
+            except Exception as exc:
+                failed_uploads.append(f"Q{q_num} ({exc})")
+                continue
 
+            ans = answers[q_num]
             d1_query(
                 """
                 INSERT INTO questions (paper_id, q_num, file_id, correct_option, explanation)
@@ -439,7 +502,7 @@ def main():
                 [paper_id, q_num, file_id, ans["correct_option"], ans["explanation"]],
             )
             imported += 1
-            time.sleep(0.4)
+            time.sleep(0.7)
 
         msg = (
             f"Done! Imported {imported}/{len(answers)} questions for "
@@ -447,7 +510,9 @@ def main():
             f"Send /drafts to preview Q1 and publish."
         )
         if missing_crops:
-            msg += f"\nNote: Could not auto-detect crops for Q{missing_crops}."
+            msg += f"\nMissing crops: Q{missing_crops}."
+        if failed_uploads:
+            msg += f"\nUpload errors: {'; '.join(failed_uploads[:5])}"
         notify_admin(msg)
 
     except Exception as exc:
