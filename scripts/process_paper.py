@@ -69,7 +69,7 @@ def download_telegram_file(file_id: str, dest: Path) -> Path:
     return dest
 
 
-def call_gemini_json(client: genai.Client, contents: list) -> dict:
+def call_gemini_json(client: genai.Client, contents: list):
     response = None
     last_err = None
 
@@ -123,10 +123,16 @@ def parse_skema_with_gemini(client: genai.Client, skema_pdf_path: Path) -> dict[
         except Exception:
             pass
 
+    raw_answers = parsed if isinstance(parsed, list) else parsed.get("answers", [])
     answers = {}
-    for item in parsed.get("answers", []):
-        q_num = int(item["q_num"])
-        opt = str(item["option"]).strip().upper()
+    for item in raw_answers:
+        if not isinstance(item, dict):
+            continue
+        try:
+            q_num = int(item["q_num"])
+            opt = str(item["option"]).strip().upper()
+        except (KeyError, TypeError, ValueError):
+            continue
         if opt in OPTION_TO_IDX:
             answers[q_num] = {
                 "correct_option": OPTION_TO_IDX[opt],
@@ -253,7 +259,10 @@ def crop_questions_vision_mode(
         contents.append(prompt)
 
         parsed = call_gemini_json(client, contents)
-        for item in parsed.get("items", []):
+        raw_items = parsed if isinstance(parsed, list) else parsed.get("items", [])
+        for item in raw_items:
+            if not isinstance(item, dict):
+                continue
             try:
                 q_num = int(item["q_num"])
                 page_num = int(item["page"])
