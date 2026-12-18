@@ -5,8 +5,8 @@ compatibility_date = "2026-01-01"
 [[d1_databases]]
 binding = "DB"
 database_name = "spm-quiz-db"
-database_id = "PASTE_YOUR_D1_DATABASE_ID_HERE"
+database_id = "0fd71ebd-4001-4184-baf0-5a0ea6daf0dc"
 
 [vars]
 # Format: "your-github-username/your-repo-name"
-GITHUB_REPO = "PASTE_YOUR_GITHUB_USERNAME/spm-quiz-bot"
+GITHUB_REPO = "zephyr-developer/spm-quiz-bot"
