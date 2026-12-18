@@ -3,7 +3,9 @@ Zero-Cost SPM Paper 1 PDF Cropper + Skema Parser
 Runs in GitHub Actions (or locally) to:
   1. Download Question PDF + Skema PDF from Telegram
   2. Parse Paper 1 (Kertas 1) answer key from Skema PDF (including combined K1+K2 PDFs) using Gemini API
-  3. Detect & crop each question (1..40/50) using PyMuPDF into crisp PNGs
+  3. Detect & crop each question (1..40/50):
+       - Fast text-based cropping via PyMuPDF for digital PDFs
+       - Automatic Gemini Vision bounding-box cropping for scanned / image-only PDFs
   4. Upload each PNG to your private Telegram Storage Channel to obtain permanent file_ids
   5. Save paper + questions into Cloudflare D1 as a 'draft' and notify admin(s) on Telegram
 """
@@ -39,6 +41,13 @@ OPTION_TO_IDX = {"A": 0, "B": 1, "C": 2, "D": 3}
 QUESTION_RE = re.compile(r"^\s*(\d{1,2})\s*[\.\)]?\s*$")
 QUESTION_PREFIX_RE = re.compile(r"^\s*(\d{1,2})\s*[\.\)]\s+\S")
 
+MODELS_TO_TRY = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+    "gemini-3-flash-preview",
+]
+
 
 def tg_api(method: str, data=None, files=None):
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
@@ -60,8 +69,37 @@ def download_telegram_file(file_id: str, dest: Path) -> Path:
     return dest
 
 
-def parse_skema_with_gemini(skema_pdf_path: Path) -> dict[int, dict]:
-    client = genai.Client(api_key=GEMINI_API_KEY)
+def call_gemini_json(client: genai.Client, contents: list) -> dict:
+    response = None
+    last_err = None
+
+    for model_name in MODELS_TO_TRY:
+        for attempt in range(3):
+            try:
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                    ),
+                )
+                break
+            except Exception as exc:
+                last_err = exc
+                msg = str(exc)
+                if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
+                    time.sleep(5 * (attempt + 1))
+                    continue
+                break
+        if response is not None:
+            break
+
+    if response is None:
+        raise last_err
+    return json.loads(response.text)
+
+
+def parse_skema_with_gemini(client: genai.Client, skema_pdf_path: Path) -> dict[int, dict]:
     uploaded = client.files.upload(file=str(skema_pdf_path))
 
     prompt = (
@@ -77,45 +115,14 @@ def parse_skema_with_gemini(skema_pdf_path: Path) -> dict[int, dict]:
         "- Include every Paper 1 question number found in the answer key."
     )
 
-    models_to_try = [
-        "gemini-3.5-flash-lite",
-        "gemini-3.1-flash-lite",
-        "gemini-3.6-flash",
-        "gemini-3-flash-preview",
-    ]
-    response = None
-    last_err = None
-
     try:
-        for model_name in models_to_try:
-            for attempt in range(3):
-                try:
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=[uploaded, prompt],
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                        ),
-                    )
-                    break
-                except Exception as exc:
-                    last_err = exc
-                    msg = str(exc)
-                    if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
-                        time.sleep(5 * (attempt + 1))
-                        continue
-                    break
-            if response is not None:
-                break
-        if response is None:
-            raise last_err
+        parsed = call_gemini_json(client, [uploaded, prompt])
     finally:
         try:
             client.files.delete(name=uploaded.name)
         except Exception:
             pass
 
-    parsed = json.loads(response.text)
     answers = {}
     for item in parsed.get("answers", []):
         q_num = int(item["q_num"])
@@ -141,25 +148,32 @@ def trim_whitespace(img: Image.Image, pad: int = 16) -> Image.Image:
     return img.crop((left, top, right, bottom))
 
 
-def crop_questions_from_pdf(pdf_path: Path, expected_max_q: int = 40) -> dict[int, bytes]:
-    """
-    Finds ascending question numbers (1..expected_max_q) anchored near the left margin
-    and crops each question's vertical region into a crisp PNG.
-    """
-    doc = fitz.open(pdf_path)
-    markers = []  # list of (page_idx, y0, q_num)
+def stitch_vertical(images: list[Image.Image], gap: int = 12) -> Image.Image:
+    if len(images) == 1:
+        return images[0]
+    max_w = max(im.width for im in images)
+    total_h = sum(im.height for im in images) + gap * (len(images) - 1)
+    canvas = Image.new("RGB", (max_w, total_h), (255, 255, 255))
+    y = 0
+    for im in images:
+        canvas.paste(im, (0, y))
+        y += im.height + gap
+    return canvas
+
+
+def crop_questions_text_mode(doc: fitz.Document, expected_max_q: int) -> dict[int, bytes]:
+    """Fast cropping for digital PDFs that have an embedded text layer."""
+    markers = []
     expected_next = 1
 
     for page_idx, page in enumerate(doc):
         page_w = page.rect.width
         page_h = page.rect.height
-        # Ignore header/footer bands (top 5% and bottom 6%)
         top_cut = page_h * 0.05
         bot_cut = page_h * 0.94
-        left_limit = page_w * 0.22  # Question numbers sit near the left margin
+        left_limit = page_w * 0.22
 
         words = page.get_text("words")
-        # Sort top-to-bottom, left-to-right
         words.sort(key=lambda w: (round(w[1], 1), w[0]))
 
         for x0, y0, x1, y1, text, *_ in words:
@@ -174,9 +188,7 @@ def crop_questions_from_pdf(pdf_path: Path, expected_max_q: int = 40) -> dict[in
                 expected_next = num + 1
 
     cropped_pngs: dict[int, bytes] = {}
-    dpi = 200
-    zoom = dpi / 72.0
-    mat = fitz.Matrix(zoom, zoom)
+    mat = fitz.Matrix(200 / 72.0, 200 / 72.0)
 
     for idx, (p_idx, y_start, q_num) in enumerate(markers):
         page = doc[p_idx]
@@ -184,7 +196,6 @@ def crop_questions_from_pdf(pdf_path: Path, expected_max_q: int = 40) -> dict[in
         page_w = page.rect.width
         footer_y = page_h * 0.93
 
-        # Determine end y on this page
         if idx + 1 < len(markers) and markers[idx + 1][0] == p_idx:
             y_end = max(y_start + 30.0, markers[idx + 1][1] - 6.0)
         else:
@@ -199,8 +210,115 @@ def crop_questions_from_pdf(pdf_path: Path, expected_max_q: int = 40) -> dict[in
         img.save(buf, format="PNG", optimize=True)
         cropped_pngs[q_num] = buf.getvalue()
 
-    doc.close()
     return cropped_pngs
+
+
+def crop_questions_vision_mode(
+    client: genai.Client, doc: fitz.Document, expected_max_q: int
+) -> dict[int, bytes]:
+    """
+    Gemini Vision fallback for scanned / image-only PDFs.
+    Sends pages in batches of 4 and asks for 0..1000 bounding boxes per question.
+    """
+    low_mat = fitz.Matrix(110 / 72.0, 110 / 72.0)
+    high_mat = fitz.Matrix(200 / 72.0, 200 / 72.0)
+    batch_size = 4
+
+    # Map q_num -> list of (page_idx, [ymin, xmin, ymax, xmax])
+    boxes_by_q: dict[int, list[tuple[int, list[int]]]] = {}
+
+    for start in range(0, len(doc), batch_size):
+        end = min(start + batch_size, len(doc))
+        contents = []
+        for p_idx in range(start, end):
+            pix = doc[p_idx].get_pixmap(matrix=low_mat, alpha=False)
+            im = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=80)
+            contents.append(f"PAGE {p_idx + 1}:")
+            contents.append(types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"))
+
+        prompt = (
+            f"Locate every SPM Paper 1 multiple-choice question (numbered 1 to {expected_max_q}) "
+            "visible in the pages above. Skip cover pages, instructions, or blank pages.\n"
+            "For each question (including its diagram, table, bilingual text, and options A B C D), "
+            "return its bounding box in 0..1000 normalized coordinates.\n"
+            "Return ONLY valid JSON:\n"
+            '{"items": [{"q_num": 1, "page": 2, "ymin": 100, "xmin": 30, "ymax": 480, "xmax": 970}]}\n'
+            "Rules:\n"
+            "- page must match the exact PAGE number label shown before each image.\n"
+            "- Include generous margin around diagrams and options A/B/C/D so nothing is cut off.\n"
+            "- If a single question continues onto the next page, output a second item with the same q_num on that next page."
+        )
+        contents.append(prompt)
+
+        parsed = call_gemini_json(client, contents)
+        for item in parsed.get("items", []):
+            try:
+                q_num = int(item["q_num"])
+                page_num = int(item["page"])
+                ymin = max(0, min(1000, int(item["ymin"])))
+                xmin = max(0, min(1000, int(item["xmin"])))
+                ymax = max(0, min(1000, int(item["ymax"])))
+                xmax = max(0, min(1000, int(item["xmax"])))
+            except (KeyError, TypeError, ValueError):
+                continue
+
+            if not (1 <= q_num <= expected_max_q):
+                continue
+            if not (start + 1 <= page_num <= end):
+                continue
+            if ymax <= ymin + 15 or xmax <= xmin + 30:
+                continue
+
+            boxes_by_q.setdefault(q_num, []).append((page_num - 1, [ymin, xmin, ymax, xmax]))
+
+        if end < len(doc):
+            time.sleep(2.0)  # Stay comfortably under free-tier RPM limits
+
+    # Render high-res crops for each detected question
+    page_cache: dict[int, Image.Image] = {}
+    cropped_pngs: dict[int, bytes] = {}
+
+    for q_num, parts in sorted(boxes_by_q.items()):
+        part_imgs = []
+        for p_idx, (ymin, xmin, ymax, xmax) in sorted(parts, key=lambda x: (x[0], x[1][0])):
+            if p_idx not in page_cache:
+                pix = doc[p_idx].get_pixmap(matrix=high_mat, alpha=False)
+                page_cache[p_idx] = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+            full_img = page_cache[p_idx]
+            w, h = full_img.size
+            pad = 14
+            left = max(0, int(xmin / 1000.0 * w) - pad)
+            top = max(0, int(ymin / 1000.0 * h) - pad)
+            right = min(w, int(xmax / 1000.0 * w) + pad)
+            bottom = min(h, int(ymax / 1000.0 * h) + pad)
+            crop = trim_whitespace(full_img.crop((left, top, right, bottom)), pad=16)
+            part_imgs.append(crop)
+
+        if part_imgs:
+            final_img = stitch_vertical(part_imgs)
+            buf = io.BytesIO()
+            final_img.save(buf, format="PNG", optimize=True)
+            cropped_pngs[q_num] = buf.getvalue()
+
+    return cropped_pngs
+
+
+def crop_questions_from_pdf(
+    client: genai.Client, pdf_path: Path, expected_max_q: int = 40
+) -> dict[int, bytes]:
+    doc = fitz.open(pdf_path)
+    try:
+        crops = crop_questions_text_mode(doc, expected_max_q)
+        # If the PDF is scanned/image-only (few or zero text-detected questions), use Gemini Vision
+        if len(crops) < max(5, expected_max_q // 2):
+            vision_crops = crop_questions_vision_mode(client, doc, expected_max_q)
+            if len(vision_crops) > len(crops):
+                crops = vision_crops
+        return crops
+    finally:
+        doc.close()
 
 
 def upload_to_storage_channel(png_bytes: bytes, caption: str) -> str:
@@ -209,7 +327,6 @@ def upload_to_storage_channel(png_bytes: bytes, caption: str) -> str:
         data={"chat_id": STORAGE_CHANNEL_ID, "caption": caption},
         files={"photo": ("question.png", png_bytes, "image/png")},
     )
-    # Telegram returns multiple sizes; last entry is highest resolution
     return res["photo"][-1]["file_id"]
 
 
@@ -243,17 +360,18 @@ def notify_admin(text: str):
 def main():
     work = Path("tmp_paper")
     work.mkdir(exist_ok=True)
+    client = genai.Client(api_key=GEMINI_API_KEY)
 
     try:
         q_pdf = download_telegram_file(QUESTION_FILE_ID, work / "questions.pdf")
         s_pdf = download_telegram_file(SKEMA_FILE_ID, work / "skema.pdf")
 
-        answers = parse_skema_with_gemini(s_pdf)
+        answers = parse_skema_with_gemini(client, s_pdf)
         if not answers:
             raise RuntimeError("Could not extract any answers from the Skema PDF.")
 
         max_q = max(answers.keys())
-        crops = crop_questions_from_pdf(q_pdf, expected_max_q=max_q)
+        crops = crop_questions_from_pdf(client, q_pdf, expected_max_q=max_q)
 
         # Upsert paper row as draft
         d1_query(
